@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "Samples",
+	"Description": "Vertex shader sample: a cube drawn with custom global vertex/pixel shaders.",
+	"Modules": [
+		{
+			"Name": "VertexShaderSampleShaders",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		},
+		{
+			"Name": "VertexShaderSample",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

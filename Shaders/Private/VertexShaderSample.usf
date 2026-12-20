@@ -1,0 +1,150 @@
+// ============================================================================
+//  VertexShaderSample.usf
+//
+//  頂点シェーダーのサンプル。
+//    1. 頂点バッファから「位置・頂点色・UV・法線」を受け取る（頂点属性）
+//    2. 頂点の位置を動かす（ねじれアニメーション）
+//    3. ローカル空間 → ワールド空間 → クリップ空間 へ座標変換する
+//    4. 頂点色・UV・法線を後段（ピクセルシェーダー）へ渡す
+//
+//  プロジェクト直下の Shaders フォルダは、エンジン起動時に仮想パス "/Project" へ
+//  自動でマッピングされる。このファイルは "/Project/Private/VertexShaderSample.usf"。
+//  C++ 側の対応: Source/VertexShaderSampleShaders/Private/CubeShaders.h / .cpp
+// ============================================================================
+
+#include "/Engine/Public/Platform.ush"
+
+// ----------------------------------------------------------------------------
+// 頂点シェーダーのパラメータ（C++ の FVertexShaderSampleVS::FParameters と名前・型を合わせる）
+// ----------------------------------------------------------------------------
+float4x4 LocalToWorld;        // モデル行列   : ローカル空間 → ワールド空間 (*)
+float4x4 WorldToClip;         // ビュー×射影  : ワールド空間 → クリップ空間 (*)
+float4x4 NormalLocalToWorld;  // 法線用の行列 : LocalToWorld の逆転置行列（拡大縮小が不均一でも法線が正しく向く）
+float    TwistAngle;          // ねじれ角 [rad]。上面がこの角度、底面が逆向きに同じ角度だけ回る
+
+// (*) UE5 は広大なワールド (Large World Coordinates) に対応するため、GPU では
+//     「カメラ付近を原点に平行移動したワールド空間 (Translated World)」を使う。
+//     C++ 側 (VertexShaderSampleViewExtension.cpp) でその空間の行列にしてから渡している。
+
+// ----------------------------------------------------------------------------
+// ピクセルシェーダーのパラメータ（C++ の FVertexShaderSamplePS::FParameters と対応）
+// ----------------------------------------------------------------------------
+Texture2D    BaseTexture;
+SamplerState BaseTextureSampler;
+uint         bUseTexture;     // 0: UV からチェッカー模様を作る / 1: BaseTexture を貼る
+uint         ViewMode;        // 0: 通常 / 1: 頂点色 / 2: UV / 3: ワールド法線
+
+// ----------------------------------------------------------------------------
+// 頂点シェーダーの入力 = 頂点属性
+//   ATTRIBUTEn の n は、C++ の頂点宣言 FVertexElement の AttributeIndex と一致させる
+//   （CubeMesh.cpp の FVertexShaderSampleCubeMesh::InitRHI を参照）
+// ----------------------------------------------------------------------------
+struct FVertexInput
+{
+	float3 Position : ATTRIBUTE0;   // 位置   FVector3f / VET_Float3
+	float4 Color    : ATTRIBUTE1;   // 頂点色 FColor    / VET_Color（0〜255 が 0.0〜1.0 になって届く）
+	float2 UV       : ATTRIBUTE2;   // UV     FVector2f / VET_Float2
+	float3 Normal   : ATTRIBUTE3;   // 法線   FVector3f / VET_Float3
+};
+
+// ----------------------------------------------------------------------------
+// 頂点シェーダーの出力 = ピクセルシェーダーの入力
+//   SV_POSITION 以外の値は、ラスタライザが三角形の内部で補間してからピクセルシェーダーへ渡す。
+//   （頂点ごとに違う色や UV が、面の上でなめらかに変化するのはこのため）
+// ----------------------------------------------------------------------------
+struct FVertexOutput
+{
+	float4 Position    : SV_POSITION; // クリップ空間の座標（必須。GPU はこれで画面上の位置と深度を決める）
+	float4 Color       : COLOR0;      // 頂点色
+	float2 UV          : TEXCOORD0;   // テクスチャ座標
+	float3 WorldNormal : TEXCOORD1;   // ワールド空間の法線（ライティング用）
+};
+
+// Z 軸まわりに回転する
+float3 RotateAroundZ(float3 V, float Angle)
+{
+	float S, C;
+	sincos(Angle, S, C);
+	return float3(C * V.x - S * V.y, S * V.x + C * V.y, V.z);
+}
+
+// ============================================================================
+//  頂点シェーダー: 頂点 1 つにつき 1 回実行される
+// ============================================================================
+void MainVS(in FVertexInput Input, out FVertexOutput Output)
+{
+	// (1) 頂点アニメーション（ローカル空間で位置を動かす）
+	//     頂点の高さ z（-0.5〜+0.5）に比例した角度で Z 軸まわりに回すと、立方体がねじれる。
+	const float  Angle         = TwistAngle * (Input.Position.z * 2.0);
+	const float3 LocalPosition = RotateAroundZ(Input.Position, Angle);
+	const float3 LocalNormal   = RotateAroundZ(Input.Normal, Angle);   // 近似（ねじれによる法線の傾きは無視）
+
+	// (2) ローカル空間 → ワールド空間
+	//     UE は「行ベクトル × 行列」の順に掛ける（mul(ベクトル, 行列)）。
+	//     w = 1 にすると行列の平行移動成分が効く。
+	const float4 WorldPosition = mul(float4(LocalPosition, 1.0), LocalToWorld);
+
+	// (3) ワールド空間 → クリップ空間
+	//     この後 GPU が x, y, z を w で割り（透視除算）、画面上の位置と深度に変換する。
+	Output.Position = mul(WorldPosition, WorldToClip);
+
+	// (4) 後段（ピクセルシェーダー）へ渡す属性
+	Output.Color       = Input.Color;
+	Output.UV          = Input.UV;
+	Output.WorldNormal = normalize(mul(LocalNormal, (float3x3)NormalLocalToWorld));
+}
+
+// UV から 8x8 のチェッカー模様を作る（テクスチャ未設定時に使う）
+float3 CheckerPattern(float2 UV)
+{
+	const float2 Cell    = floor(UV * 8.0);
+	const float  Checker = frac((Cell.x + Cell.y) * 0.5) * 2.0;   // 0 か 1
+	return lerp(0.55, 1.0, Checker).xxx;
+}
+
+// ============================================================================
+//  ピクセルシェーダー: 画面のピクセル 1 つにつき 1 回実行される
+//  （頂点シェーダーの出力が補間された値を受け取る）
+// ============================================================================
+void MainPS(in FVertexOutput Input, out float4 OutColor : SV_Target0)
+{
+	const float3 N = normalize(Input.WorldNormal);   // 補間で長さが 1 からずれるので正規化し直す
+	float3 Color;
+
+	if (ViewMode == 1)
+	{
+		// 頂点色だけを表示
+		Color = Input.Color.rgb;
+	}
+	else if (ViewMode == 2)
+	{
+		// UV を色で表示（U → 赤, V → 緑）
+		Color = float3(Input.UV, 0.0);
+	}
+	else if (ViewMode == 3)
+	{
+		// ワールド法線を色で表示（-1〜1 を 0〜1 に）
+		Color = N * 0.5 + 0.5;
+	}
+	else
+	{
+		// 通常: (テクスチャ or チェッカー模様) × 頂点色 × 簡単なライティング
+		float3 Albedo;
+		if (bUseTexture != 0)
+		{
+			Albedo = BaseTexture.Sample(BaseTextureSampler, Input.UV).rgb;
+		}
+		else
+		{
+			Albedo = CheckerPattern(Input.UV);
+		}
+
+		const float3 DirectionToLight = normalize(float3(0.4, 0.3, 0.85));  // ワールド空間の固定ライト
+		const float  Lighting         = 0.35 + 0.65 * saturate(dot(N, DirectionToLight));
+		Color = Albedo * Input.Color.rgb * Lighting;
+	}
+
+	// 書き込み先はトーンマッピング前の HDR シーンカラー（露出補正済みの値）なので、
+	// 0〜1 の色をそのまま書くと、ほどよい明るさで表示される。
+	OutColor = float4(Color, 1.0);
+}
